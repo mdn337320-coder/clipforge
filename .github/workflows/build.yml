@@ -1,1 +1,77 @@
+name: build-apk
 
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Create Flutter app
+        run: |
+          if [ ! -d app ]; then
+            flutter create --platforms=android --project-name clipforge app
+          fi
+
+      - name: Install CMake and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+
+      - name: Copy Dart code and add packages
+        working-directory: app
+        run: |
+          cp ../lib/*.dart lib/
+          flutter pub add image_picker video_player path_provider whisper_cpp_flutter_plus
+
+      - name: Patch Android project
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          gradle = pathlib.Path('app/android/app/build.gradle.kts')
+          if gradle.exists():
+              s = gradle.read_text()
+              s = re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion', 'minSdk = 24', s)
+              deps = ('    implementation("androidx.media3:media3-transformer:1.6.1")\n'
+                      '    implementation("androidx.media3:media3-effect:1.6.1")\n'
+                      '    implementation("androidx.media3:media3-common:1.6.1")\n')
+              if 'media3-transformer' not in s:
+                  if 'dependencies {' in s:
+                      s = s.replace('dependencies {\n', 'dependencies {\n' + deps, 1)
+                  else:
+                      s += '\ndependencies {\n' + deps + '}\n'
+              gradle.write_text(s)
+          manifest = pathlib.Path('app/android/app/src/main/AndroidManifest.xml')
+          m = manifest.read_text()
+          if 'android.permission.INTERNET' not in m:
+              m = re.sub(r'(<manifest[^>]*>)',
+                         r'\1\n    <uses-permission android:name="android.permission.INTERNET" />',
+                         m, count=1)
+              manifest.write_text(m)
+          print('Patched Gradle and manifest')
+          PY
+
+      - name: Insert native Android code
+        run: |
+          MAIN=$(find app/android/app/src/main -name MainActivity.kt | head -1)
+          PKG=$(grep -m1 '^package ' "$MAIN" | sed 's/package //; s/;//; s/\r//; s/ //g')
+          DIR=$(dirname "$MAIN")
+          echo "Package: $PKG"
+          sed "s/__PKG__/$PKG/g" native/MainActivity.kt > "$DIR/MainActivity.kt"
+          sed "s/__PKG__/$PKG/g" native/ClipForgeEngine.kt > "$DIR/ClipForgeEngine.kt"
+
+      - name: Build APK
+        working-directory: app
+        run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipforge-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
